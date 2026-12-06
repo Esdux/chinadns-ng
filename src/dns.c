@@ -493,6 +493,18 @@ static bool check_ip_datalen(u16 rtype, const struct dns_record *noalias record)
     return true;
 }
 
+/* issue #199: match the hard-coded "no service" answers of a polluted
+ * upstream: 0.0.0.0/127.0.0.1 for A, ::/::1 for AAAA. */
+static bool is_invalid_answer_ip(const void *ip, bool v4) {
+    static const u8 zero4[IPV4_LEN] = { 0 };
+    static const u8 loopback4[IPV4_LEN] = { 127, 0, 0, 1 };
+    static const u8 zero6[IPV6_LEN] = { 0 };
+    static const u8 loopback6[IPV6_LEN] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    size_t len = v4 ? IPV4_LEN : IPV6_LEN;
+    return memcmp(ip, v4 ? zero4 : zero6, len) == 0 ||
+        memcmp(ip, v4 ? loopback4 : loopback6, len) == 0;
+}
+
 struct test_ip_ud {
     const struct ipset_testctx *ctx;
     int res;
@@ -517,6 +529,11 @@ static bool test_ip(struct dns_record *noalias record, int rnamelen, void *ud, b
     return true;
 }
 
+struct add_ip_ud {
+    struct ipset_addctx *ctx;
+    bool skip_invalid;
+};
+
 static bool add_ip(struct dns_record *noalias record, int rnamelen, void *ud, bool *noalias is_break) {
     (void)rnamelen;
     (void)is_break;
@@ -527,9 +544,11 @@ static bool add_ip(struct dns_record *noalias record, int rnamelen, void *ud, bo
         unlikely_if (!check_ip_datalen(rtype, record))
             return false;
 
-        struct ipset_addctx *ctx = ud;
+        struct add_ip_ud *u = ud;
         bool v4 = rtype == DNS_TYPE_A;
-        ipset_add_ip(ctx, record->rdata, v4);
+        if (u->skip_invalid && is_invalid_answer_ip(record->rdata, v4))
+            return true;
+        ipset_add_ip(u->ctx, record->rdata, v4);
     }
 
     return true;
@@ -551,14 +570,62 @@ int dns_test_ip(const void *noalias msg, ssize_t len, int qnamelen, const struct
     return ud.res;
 }
 
-void dns_add_ip(const void *noalias msg, ssize_t len, int qnamelen, struct ipset_addctx *noalias ctx) {
+struct invalid_reply_ud {
+    int total;
+    int invalid;
+};
+
+static bool check_invalid_answer(struct dns_record *noalias record, int rnamelen, void *ud, bool *noalias is_break) {
+    (void)rnamelen;
+    (void)is_break;
+
+    u16 rtype = ntohs(record->rtype);
+    if (rtype != DNS_TYPE_A && rtype != DNS_TYPE_AAAA)
+        return true;
+
+    unlikely_if (!check_ip_datalen(rtype, record))
+        return false;
+
+    struct invalid_reply_ud *u = ud;
+    ++u->total;
+    if (is_invalid_answer_ip(record->rdata, rtype == DNS_TYPE_A))
+        ++u->invalid;
+
+    return true;
+}
+
+bool dns_is_invalid_reply(const void *noalias msg, ssize_t len, int qnamelen) {
+    if (!dns_is_good(msg))
+        return false;
+
+    int count = get_answer_count(msg);
+    if (count <= 0)
+        return false;
+
+    move_to_records(msg, len, qnamelen);
+
+    struct invalid_reply_ud ud = {
+        .total = 0,
+        .invalid = 0,
+    };
+    unlikely_if (!foreach_record((void **)&msg, &len, count, check_invalid_answer, &ud))
+        return false;
+
+    return ud.total > 0 && ud.total == ud.invalid;
+}
+
+void dns_add_ip(const void *noalias msg, ssize_t len, int qnamelen, struct ipset_addctx *noalias ctx, bool skip_invalid) {
     if (!dns_is_good(msg))
         return;
 
     int count = get_answer_count(msg);
     move_to_records(msg, len, qnamelen);
 
-    foreach_record((void **)&msg, &len, count, add_ip, ctx);
+    struct add_ip_ud ud = {
+        .ctx = ctx,
+        .skip_invalid = skip_invalid,
+    };
+    foreach_record((void **)&msg, &len, count, add_ip, &ud);
     ipset_end_add_ip(ctx);
 }
 

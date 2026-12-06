@@ -106,8 +106,13 @@ bool dns_check_reply(void *noalias msg, ssize_t len, char *noalias ascii_name, i
 /* check if the answer ip is chnip (check qtype before call) */
 int dns_test_ip(const void *noalias msg, ssize_t len, int qnamelen, const struct ipset_testctx *noalias ctx);
 
-/* add the answer ip to ipset/nftset (tag:chn, tag:gfw) */
-void dns_add_ip(const void *noalias msg, ssize_t len, int qnamelen, struct ipset_addctx *noalias ctx);
+/* true if every A/AAAA answer is an invalid address: 0.0.0.0 or 127.0.0.1
+ * for A, :: or ::1 for AAAA (issue #199); false for other replies */
+bool dns_is_invalid_reply(const void *noalias msg, ssize_t len, int qnamelen);
+
+/* add the answer ip to ipset/nftset (tag:chn, tag:gfw); skip_invalid
+ * leaves out the invalid addresses of issue #199 (tag:chn only) */
+void dns_add_ip(const void *noalias msg, ssize_t len, int qnamelen, struct ipset_addctx *noalias ctx, bool skip_invalid);
 
 /* return -1 if failed */
 i32 dns_get_ttl(void *noalias msg, ssize_t len, int qnamelen, i32 nodata_ttl, i32 min_ttl, i32 max_ttl);

@@ -116,6 +116,7 @@ struct query {
     struct socket_addr peer;
     struct tcp_client *tcp_client;
     struct message *trust_reply;
+    struct message *invalid_reply; /* last-resort tag:chn answer (issue #199) */
 };
 
 /* session entries are kept in send order, so `expire_at` grows along the list
@@ -505,6 +506,7 @@ static void query_delete(struct query *q) {
     list_remove(&q->deadline);
     query_release_refs(q);
     message_unref(q->trust_reply);
+    message_unref(q->invalid_reply);
     if (q->tcp_client) {
         if (!q->tcp_client->refs) abort();
         --q->tcp_client->refs;
@@ -1191,7 +1193,7 @@ static void handle_query(struct message *msg, enum query_from from,
     struct message *cached = answer_buf;
     if (cacheable && cache_get(msg->data, qnamelen, cached, &ttl, &refresh_ttl, &add_ip)) {
         if (add_ip && tag != TAG_NONE && (qtype == DNS_TYPE_A || qtype == DNS_TYPE_AAAA) && ip_addctx[tag])
-            dns_add_ip(cached->data, cached->len, qnamelen, ip_addctx[tag]);
+            dns_add_ip(cached->data, cached->len, qnamelen, ip_addctx[tag], tag == TAG_CHN);
         send_immediate(cached, qnamelen, original_id, bufsz, from, udp_listener, peer, tcp_client);
         if (ttl > refresh_ttl) return;
         if (raw_udp && cached->len + 30 > DNS_EDNS_MINSIZE) raw_udp = false;
@@ -1269,9 +1271,29 @@ static void upstream_on_reply(struct upstream_session *session, struct message *
     int test_result = DNS_TEST_IP_OTHER_CASE;
     struct message *selected = reply;
 
+    /* issue #199: a tag:chn upstream that answers with only invalid addresses
+     * (0.0.0.0/127.0.0.1 for A, ::/::1 for AAAA) is treated as polluted.
+     * Keep its first such reply as a last resort and wait for another
+     * upstream; it is only sent when no other upstream is left to answer. */
+    bool invalid_reply = address_query && session->config->tag == TAG_CHN &&
+        dns_is_invalid_reply(reply->data, reply->len, qnamelen);
+    if (invalid_reply) {
+        log_verbose("discard invalid reply qid:%u from %s", (uint)qid, session->config->url);
+        if (q->tag == TAG_NONE) {
+            /* a polluted chn answer is by definition not a china ip */
+            q->verdict = VERDICT_NON_CHINA;
+        }
+        if (!q->invalid_reply)
+            q->invalid_reply = message_from(reply->data, reply->len);
+    }
+
     if (q->tag == TAG_NONE && address_query) {
         if (session->config->tag == TAG_CHN) {
-            if (q->verdict == VERDICT_CHINA ||
+            if (invalid_reply) {
+                if (q->trust_reply) selected = q->trust_reply;
+                else if (q->refs) return;
+                else selected = q->invalid_reply;
+            } else if (q->verdict == VERDICT_CHINA ||
                 use_china_reply(reply, qnamelen, q->cacheable, &test_result)) {
                 log_verbose("accept qid:%u from %s", (uint)qid, session->config->url);
             } else if (q->trust_reply) {
@@ -1287,6 +1309,9 @@ static void upstream_on_reply(struct upstream_session *session, struct message *
                 return;
             }
         }
+    } else if (invalid_reply) {
+        if (q->refs) return;
+        selected = q->invalid_reply;
     }
 
     if (qtype == DNS_TYPE_AAAA) {
@@ -1298,10 +1323,15 @@ static void upstream_on_reply(struct upstream_session *session, struct message *
     }
 
     if (address_query && q->tag != TAG_NONE && ip_addctx[q->tag])
-        dns_add_ip(selected->data, selected->len, qnamelen, ip_addctx[q->tag]);
+        dns_add_ip(selected->data, selected->len, qnamelen, ip_addctx[q->tag], q->tag == TAG_CHN);
+
+    bool last_resort = selected == q->invalid_reply;
+    if (last_resort)
+        log_verbose("use last invalid reply qid:%u", (uint)qid);
 
     i32 ttl;
-    if (q->cacheable) cache_add(selected->data, selected->len, qnamelen, &ttl);
+    if (q->cacheable && !last_resort)
+        cache_add(selected->data, selected->len, qnamelen, &ttl);
     send_reply_to_query(q, selected);
     query_delete(q);
 }
@@ -1486,6 +1516,11 @@ static void cleanup_pending(void) {
         struct query *q = container_of(query_deadlines.next, struct query, deadline);
         if (q->request_time + (u64)g_config.upstream_timeout * 1000 > now) break;
         log_verbose("query qid:%u timeout", (uint)q->qid);
+        if (q->invalid_reply) {
+            /* issue #199: no upstream produced a usable answer; return the
+             * polluted tag:chn reply instead of dropping the query */
+            send_reply_to_query(q, q->invalid_reply);
+        }
         query_delete(q);
     }
     /* entries bound to a live query were just released by the query_delete

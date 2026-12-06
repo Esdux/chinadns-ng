@@ -57,11 +57,19 @@ def question_end(message):
 
 
 def make_answer(query, address, ttl=60):
+    return make_answer_multi(query, [address], ttl)
+
+
+def make_answer_multi(query, addresses, ttl=60):
     end = question_end(query)
-    ip = ipaddress.ip_address(address)
-    qtype = 1 if ip.version == 4 else 28
-    header = struct.pack("!HHHHHH", struct.unpack_from("!H", query)[0], 0x8180, 1, 1, 0, 0)
-    answer = struct.pack("!HHHIH", 0xC00C, qtype, 1, ttl, len(ip.packed)) + ip.packed
+    ips = [ipaddress.ip_address(address) for address in addresses]
+    qtype = 1 if ips[0].version == 4 else 28
+    assert all(ip.version == ips[0].version for ip in ips)
+    header = struct.pack("!HHHHHH", struct.unpack_from("!H", query)[0], 0x8180, 1, len(ips), 0, 0)
+    answer = b"".join(
+        struct.pack("!HHHIH", 0xC00C, qtype, 1, ttl, len(ip.packed)) + ip.packed
+        for ip in ips
+    )
     return header + query[12:end] + answer
 
 
@@ -76,13 +84,15 @@ def recv_exact(sock, size):
 
 
 class MockDNS:
-    def __init__(self, address, drop_first=0, close_after_reply=False, ttl=60, drop=False, mangle=False):
+    def __init__(self, address=None, drop_first=0, close_after_reply=False, ttl=60, drop=False, mangle=False, delay=0, addresses=None):
         self.address = address
+        self.addresses = addresses
         self.drop_first = drop_first
         self.drop = drop  # runtime toggle: silently discard every query
         self.mangle = mangle  # runtime toggle: reply with a malformed message
         self.close_after_reply = close_after_reply
         self.ttl = ttl
+        self.delay = delay  # seconds to wait before answering (test races)
         self.port = free_port()
         self.stop_event = threading.Event()
         self.counts = {"udp": 0, "tcp": 0}
@@ -111,6 +121,11 @@ class MockDNS:
         self.udp.close()
         self.tcp.close()
 
+    def make_reply(self, query):
+        if self.addresses:
+            return make_answer_multi(query, self.addresses, self.ttl)
+        return make_answer(query, self.address, self.ttl)
+
     def mangled_reply(self, query, sock, peer=None):
         # a reply with the query's qid but a corrupted question section
         mangled = struct.pack("!HH", struct.unpack_from("!H", query)[0], 0x8180) + b"\xff" * 16
@@ -134,7 +149,9 @@ class MockDNS:
             if self.mangle:
                 self.mangled_reply(query, self.udp, peer)
                 continue
-            self.udp.sendto(make_answer(query, self.address, self.ttl), peer)
+            if self.delay:
+                time.sleep(self.delay)
+            self.udp.sendto(self.make_reply(query), peer)
 
     def tcp_loop(self):
         while not self.stop_event.is_set():
@@ -162,7 +179,9 @@ class MockDNS:
                 if self.mangle:
                     self.mangled_reply(query, conn)
                     continue
-                answer = make_answer(query, self.address, self.ttl)
+                answer = self.make_reply(query)
+                if self.delay:
+                    time.sleep(self.delay)
                 conn.sendall(struct.pack("!H", len(answer)) + answer)
                 if self.close_after_reply:
                     conn.shutdown(socket.SHUT_WR)
@@ -440,6 +459,27 @@ def answer_ip(message):
     _, rtype, _, _, size = struct.unpack_from("!HHHIH", message, end)
     data = message[end + 12:end + 12 + size]
     return str(ipaddress.ip_address(data)), rtype
+
+
+def answer_ips(message):
+    end = question_end(message)
+    count = struct.unpack_from("!H", message, 6)[0]
+    result = []
+    pos = end
+    for _ in range(count):
+        if message[pos] & 0xC0 == 0xC0:
+            pos += 2
+        else:
+            while message[pos]:
+                pos += 1 + message[pos]
+            pos += 1
+        rtype, _, _, size = struct.unpack_from("!HHIH", message, pos)
+        pos += 10
+        data = message[pos:pos + size]
+        pos += size
+        if rtype in (1, 28):
+            result.append(str(ipaddress.ip_address(data)))
+    return result
 
 
 def assert_nodata(message):
@@ -1281,6 +1321,29 @@ def check_verdict(binary):
         finally:
             server.close()
             china.close()
+
+        # mixed answer: the valid address is added, invalid ones are skipped,
+        # and the DNS payload returned to the client is not rewritten
+        mixed = MockDNS(addresses=["10.9.8.8", "0.0.0.0", "127.0.0.1"])
+        mixed.start()
+        server = ChinaDNS(
+            binary,
+            "--default-tag", "chn",
+            "--china-dns", f"udp://127.0.0.1#{mixed.port}?count=0?life=0",
+            "--add-tagchn-ip", f"{add4},{add6}",
+        )
+        try:
+            reply = server.query("add-mixed.example")
+            assert answer_ips(reply) == ["10.9.8.8", "0.0.0.0", "127.0.0.1"]
+            subprocess.run(["ipset", "test", add4, "10.9.8.8"], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for invalid in ("0.0.0.0", "127.0.0.1"):
+                result = subprocess.run(["ipset", "test", add4, invalid],
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                assert result.returncode != 0, invalid
+        finally:
+            server.close()
+            mixed.close()
     finally:
         for name in (route4, route6, add4, add6):
             subprocess.run(["ipset", "destroy", name], check=False,
@@ -1305,6 +1368,100 @@ def check_dot(binary):
         dot.close()
 
 
+def check_invalid_reply_filter(binary):
+    # issue #199: a polluted tag:chn answer (0.0.0.0/127.0.0.1/::) must be
+    # dropped in favour of another china upstream's usable answer
+    bad = MockDNS("0.0.0.0")
+    good = MockDNS("192.0.2.2", delay=0.2)
+    bad.start()
+    good.start()
+    server = ChinaDNS(
+        binary,
+        "--default-tag", "chn",
+        "--timeout-sec", "2",
+        "--china-dns",
+        f"udp://127.0.0.1#{bad.port}?count=0?life=0,"
+        f"udp://127.0.0.1#{good.port}?count=0?life=0",
+    )
+    try:
+        assert answer_ip(server.query("invalid-filter.example"))[0] == "192.0.2.2"
+    finally:
+        server.close()
+        bad.close()
+        good.close()
+
+    # every tag:chn upstream polluted: the last-resort reply is still returned
+    bad1 = MockDNS("0.0.0.0")
+    bad2 = MockDNS("127.0.0.1")
+    bad1.start()
+    bad2.start()
+    server = ChinaDNS(
+        binary,
+        "--default-tag", "chn",
+        "--timeout-sec", "2",
+        "--china-dns",
+        f"udp://127.0.0.1#{bad1.port}?count=0?life=0,"
+        f"udp://127.0.0.1#{bad2.port}?count=0?life=0",
+    )
+    try:
+        assert answer_ip(server.query("all-invalid.example"))[0] in ("0.0.0.0", "127.0.0.1")
+    finally:
+        server.close()
+        bad1.close()
+        bad2.close()
+
+    # IPv6 equivalents: :: and ::1 are filtered as well
+    bad6 = MockDNS("::")
+    good6 = MockDNS("2001:db8::2", delay=0.2)
+    bad6.start()
+    good6.start()
+    server = ChinaDNS(
+        binary,
+        "--default-tag", "chn",
+        "--timeout-sec", "2",
+        "--china-dns",
+        f"udp://127.0.0.1#{bad6.port}?count=0?life=0,"
+        f"udp://127.0.0.1#{good6.port}?count=0?life=0",
+    )
+    try:
+        assert answer_ip(server.query("invalid-filter-v6.example", qtype=28))[0] == "2001:db8::2"
+    finally:
+        server.close()
+        bad6.close()
+        good6.close()
+
+    # a mixed answer keeps its payload untouched: the wire reply still carries
+    # 0.0.0.0/127.0.0.1, only the ipset write path skips them (tested in
+    # check_verdict when ipset is available)
+    mixed = MockDNS(addresses=["10.9.8.7", "0.0.0.0", "127.0.0.1"])
+    mixed.start()
+    server = ChinaDNS(
+        binary,
+        "--default-tag", "chn",
+        "--china-dns", f"udp://127.0.0.1#{mixed.port}?count=0?life=0",
+    )
+    try:
+        assert answer_ips(server.query("mixed-invalid.example")) == [
+            "10.9.8.7", "0.0.0.0", "127.0.0.1"]
+    finally:
+        server.close()
+        mixed.close()
+
+    # other groups are not filtered: a 0.0.0.0 answer from tag:gfw is expected
+    trust = MockDNS("0.0.0.0")
+    trust.start()
+    server = ChinaDNS(
+        binary,
+        "--default-tag", "gfw",
+        "--trust-dns", f"udp://127.0.0.1#{trust.port}?count=0?life=0",
+    )
+    try:
+        assert answer_ip(server.query("gfw-zero.example"))[0] == "0.0.0.0"
+    finally:
+        server.close()
+        trust.close()
+
+
 def main():
     binary = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "build/chinadns-ng")
     check_local(binary)
@@ -1316,6 +1473,7 @@ def main():
     check_case_insensitive(binary)
     check_ecs_cache(binary)
     check_config_and_groups(binary)
+    check_invalid_reply_filter(binary)
     check_rotation_and_timeout(binary)
     check_fallback(binary)
     check_fallback_tcp_primary(binary)
